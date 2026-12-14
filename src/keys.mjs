@@ -94,12 +94,12 @@ function configForWrite(keyFile) {
   return readRouterConfig(keyFile, { strict: true });
 }
 
-export function writeStoredKey(keyFile, key) {
+export function writeStoredKey(keyFile, key, settings) {
   const trimmed = key.trim();
   if (!trimmed) throw new Error("Empty DeepSeek API key");
   const encoding = process.platform === "win32" ? DPAPI : PLAIN;
   const stored = encoding === DPAPI ? dpapiProtect(trimmed) : trimmed;
-  const config = configForWrite(keyFile);
+  const config = settings ? { ...settings } : configForWrite(keyFile);
   config[FIELD] = stored;
   config[ENCODING_FIELD] = encoding;
   writeRouterConfig(keyFile, config);

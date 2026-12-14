@@ -42,6 +42,7 @@ import {
   redactProxyUrl,
   validateProxyUrl,
 } from "./proxy-config.mjs";
+import { gatewayFile, gatewayOptions, gatewaySettings } from "./function-gateway.mjs";
 import { createProxyServer } from "./proxy.mjs";
 import {
   authenticateSupervisorOwner,
@@ -484,7 +485,8 @@ async function serve(port) {
     return;
   }
   syncIfPossible(paths);
-  const deepSeekKey = resolveDeepSeekKey(process.env, paths.keyFile);
+  const gateway = gatewayOptions(paths);
+  const deepSeekKey = gateway ? gateway.deepSeekKey : resolveDeepSeekKey(process.env, paths.keyFile);
   const logger = {
     info: (message) => console.log(`${ts()} ${message}`),
     error: (message) => console.error(`${ts()} ${message}`),
@@ -511,6 +513,7 @@ async function serve(port) {
     });
   };
   server = createProxyServer({
+    ...gateway,
     deepSeekKey,
     models: loadModels(paths),
     // Keep the last good live list on disk as the offline fallback.
@@ -1122,6 +1125,24 @@ async function status(port) {
   console.log(`running (${HOST}:${port}); DeepSeek key ${ready.deepseek_key ? "configured" : "missing"}`);
 }
 
+async function manageGateway([action = "status", base, model], paths) {
+  const file = gatewayFile(paths);
+  if (action === "set") {
+    const settings = gatewaySettings(base, model);
+    const key = process.env.DSCODEX_GATEWAY_KEY?.trim() || await promptSecret("Gateway API Key: ");
+    writeStoredKey(file, key, settings);
+  } else if (action === "clear") {
+    if (existsSync(file)) unlinkSync(file);
+  } else if (action !== "status") {
+    throw new Error("Expected gateway set <base-url> <model>, status or clear");
+  }
+  const gateway = gatewayOptions(paths);
+  console.log(gateway
+    ? `Function gateway: ${new URL(gateway.deepSeekBaseUrl).host}, model ${gateway.functionGatewayModel}, key ${gateway.deepSeekKey ? "configured" : "missing"}`
+    : "Function gateway disabled");
+  if (action !== "status") console.log("Restart the router to apply gateway changes");
+}
+
 async function manageKey(subcommand, paths, port) {
   if (subcommand === "set") {
     const key = process.env.DEEPSEEK_API_KEY?.trim() || launchctlKey() || await promptSecret("DeepSeek API Key: ");
@@ -1200,6 +1221,8 @@ Usage: dscodex <command> [--port ${DEFAULT_PORT}]
 
   install     route Codex through DSCodex; the live GPT list gains 🐳 DeepSeek Flash
   sync        rebuild the offline fallback model list from models_cache.json
+  gateway set <base-url> <model>  use an HTTPS function-only gateway (prompt or DSCODEX_GATEWAY_KEY)
+  gateway status|clear  inspect or remove the separate gateway settings and key
   key set     store the DeepSeek API key (hidden prompt, or DEEPSEEK_API_KEY env)
   key status  show where the DeepSeek key comes from
   key delete  remove the stored DeepSeek key
@@ -1231,6 +1254,7 @@ async function uninstallAll(paths) {
     () => autostartDisable(paths, { quiet: true }),
     () => stopInstance(paths),
     () => uninstall({ paths }),
+    () => { if (existsSync(gatewayFile(paths))) unlinkSync(gatewayFile(paths)); },
     () => deactivateBridge(paths),
   ];
   for (const operation of operations) {
@@ -1280,6 +1304,7 @@ async function main() {
       console.log(`Synced ${catalog.models.length} catalog entries`);
       break;
     }
+    case "gateway": await manageGateway(args, paths); break;
     case "key": await manageKey(args[0] ?? "status", paths, port); break;
     case "proxy": await manageProxy(args[0] ?? "status", args.slice(1), paths, port); break;
     case "start": await start(port); break;

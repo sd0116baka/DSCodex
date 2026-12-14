@@ -8,6 +8,7 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
+import { translateRequest, translateResponse, translateStream } from "./function-tools.mjs";
 import { Readable } from "node:stream";
 import { buildCatalog } from "./catalog.mjs";
 import {
@@ -652,6 +653,7 @@ function unreachableUpstream(error, target, deepSeek) {
 export function createProxyServer({
   deepSeekKey = process.env.DEEPSEEK_API_KEY,
   deepSeekBaseUrl = DEEPSEEK_BASE_URL,
+  functionGatewayModel,
   chatGptBaseUrl = CHATGPT_CODEX_BASE_URL,
   models = [],
   onModelsRefreshed,
@@ -767,12 +769,17 @@ export function createProxyServer({
         json(response, 503, { error: { message: "DEEPSEEK_API_KEY is not configured in the DSCodex server process" } });
         return;
       }
+      let registry;
       let outgoingBody = raw;
       let rewrittenBody = false;
       if (deepSeek) {
         const body = compactionRequest
           ? buildDeepSeekCompactionBody(parsed, routerToken)
           : buildDeepSeekBody(parsed, { compactionSecret: routerToken });
+        if (functionGatewayModel) {
+          body.model = functionGatewayModel;
+          if (!compactionRequest) registry = translateRequest(body);
+        }
         outgoingBody = Buffer.from(JSON.stringify(body));
         rewrittenBody = true;
       } else {
@@ -850,7 +857,7 @@ export function createProxyServer({
         sendCompactionStream(response, {
           summary,
           secret: routerToken,
-          model: deepSeekModel.wireModel,
+          model: functionGatewayModel ?? deepSeekModel.wireModel,
           usage,
         });
         return;
@@ -863,7 +870,14 @@ export function createProxyServer({
         response.end();
         return;
       }
-      const stream = Readable.fromWeb(upstream.body);
+      const convert = registry && upstream.ok;
+      if (convert && upstream.headers.get("content-type")?.includes("application/json")) {
+        const result = translateResponse(await upstream.json(), registry);
+        response.end(JSON.stringify(result));
+        return;
+      }
+      const source = Readable.fromWeb(upstream.body);
+      const stream = convert ? Readable.from(translateStream(source, registry)) : source;
       stream.on("error", (error) => {
         // Codex hangs up as soon as it reads response.completed, which aborts the rest
         // of the upstream read; that is a finished turn, not a network fault.

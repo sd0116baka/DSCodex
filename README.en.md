@@ -1,5 +1,7 @@
 # DSCodex — DeepSeek and GPT side by side in the stock Codex / ChatGPT desktop app
 
+> This fork supports Responses gateways that only accept function tools. Run `node src/cli.mjs gateway set https://example.org/v1 MODEL_ID`, enter the separate gateway key at the prompt, then restart the router. See [gateway setup and limits](docs/function-gateway.md).
+
 <div align="center">
 
 <img src="assets/dscodex-banner.png" alt="DSCodex — DeepSeek V4.1 Flash for Codex, GPT OAuth kept" />

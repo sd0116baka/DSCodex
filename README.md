@@ -1,5 +1,7 @@
 # DSCodex — 在原版 Codex / ChatGPT 桌面端同时使用 DeepSeek 与 GPT
 
+> 本分支支持只接受函数工具的 Responses API 网关。使用 `node src/cli.mjs gateway set https://example.org/v1 MODEL_ID` 并按提示输入独立密钥。随后重启路由。详见[网关设置和限制](docs/function-gateway.md)。
+
 <div align="center">
 
 <img src="assets/dscodex-banner.png" alt="DSCodex — DeepSeek V4.1 Flash for Codex, GPT OAuth kept" />
