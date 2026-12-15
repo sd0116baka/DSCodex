@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { DEEPSEEK_MODELS, deepSeekModelFor } from "./constants.mjs";
+import { DEEPSEEK_MODELS, deepSeekModelFor, isProviderModel } from "./constants.mjs";
 
 const HIGH = {
   effort: "high",
@@ -108,11 +108,35 @@ export function buildDeepSeekCatalogEntry(template, model = DEEPSEEK_MODELS[0]) 
   return entry;
 }
 
+export function mergeProviderModels(models, store) {
+  const base = models.filter(m => !isProviderModel(m.slug));
+  const template = base.find(m => m.slug === DEEPSEEK_MODELS[0].pickerSlug);
+  if (!template || !store) return base;
+  const extra = [];
+  for (const { provider, model, slug } of store.routes()) {
+    const entry = clone(template);
+    entry.slug = slug;
+    entry.display_name = model.name + " · " + provider.name;
+    entry.description = model.id + " / " + provider.protocol;
+    entry.context_window = entry.max_context_window = model.context;
+    entry.input_modalities = model.vision ? ["text", "image"] : ["text"];
+    const levels = model.effort === "off" ? ["medium"] : ["low", "medium", "high", "xhigh", "max"];
+    entry.supported_reasoning_levels = levels.map(effort => ({ effort, description: model.effort === "off" ? "Provider default" : effort }));
+    entry.default_reasoning_level = model.effort === "off" ? "medium" : model.effort;
+    entry.base_instructions = entry.base_instructions.replaceAll(DEEPSEEK_MODELS[0].productName, "the selected model");
+    if (entry.model_messages?.instructions_template) {
+      entry.model_messages.instructions_template = entry.model_messages.instructions_template.replaceAll(DEEPSEEK_MODELS[0].productName, "the selected model");
+    }
+    extra.push(entry);
+  }
+  return [...base, ...extra];
+}
+
 export function buildCatalog(cache) {
   if (!Array.isArray(cache?.models) || cache.models.length === 0) {
     throw new Error("Codex models_cache.json has no model templates; open Codex once, then retry");
   }
-  const nativeModels = cache.models.filter((model) => !deepSeekModelFor(model?.slug));
+  const nativeModels = cache.models.filter((model) => !deepSeekModelFor(model?.slug) && !isProviderModel(model?.slug));
   if (nativeModels.length === 0) {
     throw new Error("Codex models_cache.json has no native model template; open Codex once, then retry");
   }

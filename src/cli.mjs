@@ -43,6 +43,8 @@ import {
   validateProxyUrl,
 } from "./proxy-config.mjs";
 import { gatewayFile, gatewayOptions, gatewaySettings } from "./function-gateway.mjs";
+import { ProviderStore, providersPath } from "./providers.mjs";
+import { issueSession, sessionFile } from "./admin.mjs";
 import { createProxyServer } from "./proxy.mjs";
 import {
   authenticateSupervisorOwner,
@@ -485,7 +487,13 @@ async function serve(port) {
     return;
   }
   syncIfPossible(paths);
-  const gateway = gatewayOptions(paths);
+  let gateway;
+  try { gateway = gatewayOptions(paths); }
+  catch {
+    // Neither inherit the native key nor block other providers on malformed data.
+    gateway = { deepSeekKey: "" };
+    console.error("Could not load function gateway. Its model is unavailable.");
+  }
   const deepSeekKey = gateway ? gateway.deepSeekKey : resolveDeepSeekKey(process.env, paths.keyFile);
   const logger = {
     info: (message) => console.log(`${ts()} ${message}`),
@@ -512,7 +520,11 @@ async function serve(port) {
       process.exit(0);
     });
   };
+  const providers = new ProviderStore(providersPath(paths));
+  if (providers.error) logger.error(providers.error);
   server = createProxyServer({
+    providers,
+    adminFile: sessionFile(paths),
     ...gateway,
     deepSeekKey,
     models: loadModels(paths),
@@ -1221,6 +1233,8 @@ Usage: dscodex <command> [--port ${DEFAULT_PORT}]
 
   install     route Codex through DSCodex; the live GPT list gains 🐳 DeepSeek Flash
   sync        rebuild the offline fallback model list from models_cache.json
+  providers   list configured model IDs for the CLI (no keys)
+  ui          open local provider management (use --print for a private URL)
   gateway set <base-url> <model>  use an HTTPS function-only gateway (prompt or DSCODEX_GATEWAY_KEY)
   gateway status|clear  inspect or remove the separate gateway settings and key
   key set     store the DeepSeek API key (hidden prompt, or DEEPSEEK_API_KEY env)
@@ -1254,6 +1268,7 @@ async function uninstallAll(paths) {
     () => autostartDisable(paths, { quiet: true }),
     () => stopInstance(paths),
     () => uninstall({ paths }),
+    () => { for (const file of [providersPath(paths), sessionFile(paths)]) if (existsSync(file)) unlinkSync(file); },
     () => { if (existsSync(gatewayFile(paths))) unlinkSync(gatewayFile(paths)); },
     () => deactivateBridge(paths),
   ];
@@ -1281,6 +1296,28 @@ async function main() {
   const port = parsePort(args);
   const { paths } = runtime();
   switch (command) {
+    case "providers": {
+      const store = new ProviderStore(providersPath(paths));
+      if (store.error) throw new Error(store.error);
+      console.log("ChatGPT · native GPT catalog");
+      console.log("DeepSeek Flash · deepseek/deepseek-flash");
+      for (const { provider, model, slug } of store.routes()) {
+        console.log([provider.name, model.name, provider.protocol, slug].join(" · "));
+      }
+      break;
+    }
+    case "ui": {
+      if (!await health(port, readRouterToken(paths.keyFile))) throw new Error("Start DSCodex before opening the dashboard");
+      const url = issueSession(sessionFile(paths), port);
+      if (args.includes("--print")) console.log(url);
+      else {
+        const command = process.platform === "darwin" ? "/usr/bin/open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
+        try {
+          execFileSync(command, process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url], { stdio: "ignore" });
+        } catch { throw new Error("Could not open the browser. Run dscodex ui --print for a private link."); }
+      }
+      break;
+    }
     case "install": {
       const result = install({ paths, port });
       // The app-server bridge is opt-in: a global CODEX_CLI_PATH forces the

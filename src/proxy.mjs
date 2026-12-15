@@ -10,7 +10,11 @@ import {
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import { translateRequest, translateResponse, translateStream } from "./function-tools.mjs";
 import { Readable } from "node:stream";
-import { buildCatalog } from "./catalog.mjs";
+import { handleAdmin } from "./admin.mjs";
+import { SettingsError } from "./providers.mjs";
+import { inferProvider } from "./provider-http.mjs";
+import { isProviderModel } from "./constants.mjs";
+import { buildCatalog, mergeProviderModels } from "./catalog.mjs";
 import {
   CHATGPT_CODEX_BASE_URL,
   DEEPSEEK_BASE_URL,
@@ -571,7 +575,7 @@ const MODELS_TIMEOUT_MS = 15_000;
 // response), so the router serves the live ChatGPT list with Flash merged in.
 // `fallback` is the last good merged list; it only answers when ChatGPT is
 // unreachable or failing. Auth errors pass through so Codex can refresh login.
-async function serveModels({ request, response, url, chatGptBaseUrl, fallback, logger }) {
+async function serveModels({ request, response, url, chatGptBaseUrl, fallback, logger, providers }) {
   const target = new URL(`${chatGptBaseUrl.replace(/\/$/, "")}/models${url.search}`);
   const headers = new Headers();
   for (const [name, value] of Object.entries(request.headers)) {
@@ -591,6 +595,7 @@ async function serveModels({ request, response, url, chatGptBaseUrl, fallback, l
     if (body.length > MAX_MODELS_RESPONSE_BYTES) throw new Error("ChatGPT /models response is too large");
     if (upstream.ok) {
       const catalog = buildCatalog(JSON.parse(body.toString("utf8")));
+      catalog.models = mergeProviderModels(catalog.models, providers);
       const etag = upstream.headers.get("etag");
       if (etag) response.setHeader("etag", etag);
       json(response, 200, catalog);
@@ -608,7 +613,7 @@ async function serveModels({ request, response, url, chatGptBaseUrl, fallback, l
   }
   if (fallback.length) {
     logger.info?.(`chatgpt /models -> ${status}; serving last good list (${fallback.length} models)`);
-    json(response, 200, { models: fallback });
+    json(response, 200, { models: mergeProviderModels(fallback, providers) });
   } else {
     json(response, 502, { error: { message: "DSCodex could not fetch the ChatGPT model list" } });
   }
@@ -654,6 +659,8 @@ export function createProxyServer({
   deepSeekKey = process.env.DEEPSEEK_API_KEY,
   deepSeekBaseUrl = DEEPSEEK_BASE_URL,
   functionGatewayModel,
+  providers,
+  adminFile,
   chatGptBaseUrl = CHATGPT_CODEX_BASE_URL,
   models = [],
   onModelsRefreshed,
@@ -675,6 +682,15 @@ export function createProxyServer({
 } = {}) {
   if (!validRouterToken(routerToken)) throw new Error("DSCodex routerToken is required");
   if (shutdownToken && !validRouterToken(shutdownToken)) throw new Error("Invalid DSCodex shutdownToken");
+  const builtins = () => models.filter(m => m.visibility === "list" && !isProviderModel(m.slug)).map(m => ({
+    id: m.slug, name: m.display_name, context: m.context_window, vision: m.input_modalities?.includes("image"),
+    deepseek: Boolean(deepSeekModelFor(m.slug)), upstream: deepSeekModelFor(m.slug) ? functionGatewayModel || "deepseek-flash" : m.slug,
+  }));
+  const refresh = () => {
+    models = mergeProviderModels(models, providers);
+    try { onModelsRefreshed?.({ models }); } catch { logger.error?.("Could not refresh offline model cache"); }
+  };
+  if (providers && models.length) refresh();
   const WebSocketServer = loadWebSocketServer();
   const server = http.createServer(async (request, response) => {
     const startedAt = Date.now();
@@ -684,6 +700,12 @@ export function createProxyServer({
     } catch {
       json(response, 400, { error: { message: "Invalid request URL" } });
       return;
+    }
+    if (providers && adminFile && url.pathname.startsWith("/manage/")) {
+      try {
+        return await handleAdmin(request, response, { pathname: url.pathname, store: providers, file: adminFile,
+          getBuiltins: builtins, changed: refresh, readBody: readRequestBody, json });
+      } catch { return json(response, 500, { error: "管理页暂时不可用" }); }
     }
     const pathname = authorizedPath(url.pathname, routerToken);
     if (!pathname) {
@@ -717,7 +739,7 @@ export function createProxyServer({
       return;
     }
     if (request.method === "GET" && (pathname === "/models" || pathname === "/v1/models")) {
-      const catalog = await serveModels({ request, response, url, chatGptBaseUrl, fallback: models, logger });
+      const catalog = await serveModels({ request, response, url, chatGptBaseUrl, fallback: models, logger, providers });
       if (catalog) {
         models = catalog.models;
         try {
@@ -760,6 +782,12 @@ export function createProxyServer({
         parsed = JSON.parse(decoded.toString("utf8"));
       } catch {
         throw requestError(400, "DSCodex could not parse the request body as JSON");
+      }
+      if (isProviderModel(parsed?.model)) {
+        const route = providers?.resolve(parsed.model);
+        if (!route) return json(response, 404, { error: { message: "Model disabled or removed. Select another model." } });
+        if (!["/v1/responses", "/responses"].includes(pathname)) return json(response, 404, { error: { message: "Unsupported endpoint" } });
+        return await forwardProvider(request, response, route, parsed, routerToken, logger);
       }
       const deepSeekModel = deepSeekModelFor(parsed.model);
       const deepSeek = Boolean(deepSeekModel);
@@ -884,7 +912,7 @@ export function createProxyServer({
         if (controller.signal.aborted) return;
         // Otherwise invisible: the client only sees a truncated SSE stream and
         // retries with "stream disconnected before completion".
-        logger.error?.(`upstream stream ended early: ${error instanceof Error ? error.message : String(error)}`);
+        logger.error?.(`upstream stream ended early: ${direction} ${error?.cause?.code ?? error?.code ?? error.name} after ${Date.now() - startedAt}ms`);
         response.destroy(error instanceof Error ? error : undefined);
       });
       stream.pipe(response);
@@ -964,4 +992,83 @@ export function createProxyServer({
     });
   });
   return server;
+}
+
+// Third-party model requests use their own transport. In particular, the
+// incoming request's OAuth, session identifiers and URL never leave this hop.
+async function forwardProvider(req, res, route, parsed, secret, logger) {
+  const started = Date.now();
+  const abort = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) abort.abort(); });
+  try {
+    const { model, slug } = route;
+    const compact = isCompactionRequest(parsed);
+    const body = {
+      model: model.id,
+      instructions: parsed.instructions,
+      stream: compact || parsed.stream === true,
+      store: false,
+      input: parsed.input,
+    };
+    if (Array.isArray(body.input)) {
+      body.input = normalizeToolCallReplay(body.input.map(item => convertInputItem(item, secret))
+        .filter(item => item && item.type !== "compaction_trigger" &&
+          (item.type !== "reasoning" || item.content?.some(block => block.type === "reasoning_text"))));
+      if (!model.vision && body.input.some(item => [item.content, item.output].some(parts =>
+        Array.isArray(parts) && parts.some(part => part.type === "input_image")))) {
+        throw new SettingsError("当前模型未启用图片输入，请修改模型配置或新开纯文字会话");
+      }
+    }
+    if (model.effort !== "off") {
+      const selected = parsed.reasoning?.effort;
+      body.reasoning = { effort: ["low", "medium", "high", "xhigh", "max"].includes(selected) ? selected : model.effort };
+    }
+    if (compact) {
+      body.input.push({ type: "message", role: "user", content: [{ type: "input_text", text: COMPACTION_PROMPT }] });
+    } else {
+      body.tools = parsed.tools;
+      body.tool_choice = parsed.tool_choice;
+      body.parallel_tool_calls = false;
+    }
+    const registry = translateRequest(body);
+    if (compact) {
+      delete body.tools;
+      delete body.tool_choice;
+    }
+    const upstream = await inferProvider(route, body, abort.signal);
+    logger.info?.(`provider ${route.provider.id} ${route.provider.protocol} -> ${upstream.status} ${Date.now() - started}ms`);
+    const eventStream = upstream.headers.get("content-type")?.includes("text/event-stream");
+    if (compact) {
+      const summary = eventStream ? parseCompactionUpstream(await upstream.text()) : await upstream.json().then(r =>
+        ({ summary: r.output?.map(textFromMessage).join(""), usage: r.usage }));
+      if (!summary.summary) throw new Error("Empty summary");
+      return sendCompactionStream(res, { ...summary, secret, model: slug });
+    }
+    if (!eventStream) {
+      const result = translateResponse(await upstream.json(), registry);
+      if (!Array.isArray(result.output)) throw new Error("Missing response output");
+      result.model = slug;
+      if (!body.stream) return json(res, 200, result);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const send = event => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      send({ type: "response.created", response: { ...result, status: "in_progress", output: [] } });
+      result.output.forEach((item, output_index) => send({ type: "response.output_item.done", output_index, item }));
+      send({ type: "response.completed", response: result });
+      return res.end();
+    }
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+    const source = Readable.fromWeb(upstream.body);
+    const stream = Readable.from(translateStream(source, registry));
+    stream.on("error", () => {
+      if (!abort.signal.aborted) logger.error?.(`provider ${route.provider.id} stream interrupted`);
+      res.destroy();
+    });
+    stream.pipe(res);
+  } catch (error) {
+    if (abort.signal.aborted) return;
+    const message = error instanceof SettingsError ? error.message : "供应商请求失败，请检查连接、协议及模型设置";
+    logger.error?.(`provider ${route.provider.id} request failed after ${Date.now() - started}ms`);
+    if (!res.headersSent) json(res, 502, { error: { message } });
+    else res.destroy();
+  }
 }

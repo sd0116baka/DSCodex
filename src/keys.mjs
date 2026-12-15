@@ -186,3 +186,16 @@ export function deleteStoredKey(keyFile) {
     writeRouterConfig(keyFile, config);
   }
 }
+
+// Provider records never share the native key slot. Retain DPAPI on Windows.
+export function encodeCredential(value) {
+  return process.platform === "win32"
+    ? { encoding: DPAPI, value: dpapiProtect(value) }
+    : { encoding: PLAIN, value };
+}
+
+export function decodeCredential(credential) {
+  if (credential?.encoding === DPAPI) return dpapiUnprotect(credential.value);
+  if (credential?.encoding === PLAIN && typeof credential.value === "string") return credential.value;
+  throw new Error("Invalid provider credential");
+}

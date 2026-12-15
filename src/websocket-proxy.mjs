@@ -1,4 +1,4 @@
-import { deepSeekModelFor } from "./constants.mjs";
+import { deepSeekModelFor, isProviderModel } from "./constants.mjs";
 
 const MAX_QUEUED_FRAMES = 64;
 const FORBIDDEN_CLOSE_CODES = new Set([1004, 1005, 1006, 1015]);
@@ -75,7 +75,7 @@ function routeText(text, rewriteBody) {
   } catch {
     return { text };
   }
-  if (deepSeekModelFor(requestModel(parsed))) return { deepseek: true };
+  if (isProviderModel(requestModel(parsed)) || deepSeekModelFor(requestModel(parsed))) return { deepseek: true };
   const rewritten = typeof rewriteBody === "function" ? rewriteBody(parsed) : null;
   return { text: rewritten ? JSON.stringify(rewritten) : text };
 }
@@ -225,7 +225,7 @@ export function handleResponsesUpgrade({
     return;
   }
   const hintedModel = routingHintModel(request);
-  if (deepSeekModelFor(hintedModel)) {
+  if (isProviderModel(hintedModel) || deepSeekModelFor(hintedModel)) {
     // 426 triggers the client's direct FallbackToHttp path (no retries).
     logger?.info?.(`deepseek websocket upgrade rejected with 426 ${pathname} (hint model=${hintedModel})`);
     rejectUpgrade(socket);

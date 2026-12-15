@@ -1,5 +1,7 @@
 # DSCodex — DeepSeek and GPT side by side in the stock Codex / ChatGPT desktop app
 
+**Multiple providers**　Run `dscodex ui` to manage Responses, Chat Completions and Anthropic Messages endpoints in the local dashboard. Run `dscodex providers` to list the enabled CLI model IDs. [Setup guide in Chinese](docs/providers.md)
+
 > This fork supports Responses gateways that only accept function tools. Run `node src/cli.mjs gateway set https://example.org/v1 MODEL_ID`, enter the separate gateway key at the prompt, then restart the router. See [gateway setup and limits](docs/function-gateway.md).
 
 <div align="center">

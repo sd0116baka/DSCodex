@@ -53,3 +53,6 @@ export function pathsFor(codexHome) {
     log: join(codexHome, "dscodex", "server.log"),
   };
 }
+
+// Reserve even deleted routes. A stale picker entry must never use ChatGPT.
+export const isProviderModel = model => typeof model === "string" && model.startsWith("dsc/");
