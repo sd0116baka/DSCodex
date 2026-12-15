@@ -82,3 +82,6 @@ dialog p{margin:12px 0 24px}
   .savebar{padding-block:10px}
 }
 #notice{bottom:auto;top:18px}
+.official-actions{margin-top:18px;font-size:13px;color:var(--accent)}
+.official-actions .bar{margin-left:auto}
+[hidden]{display:none!important}

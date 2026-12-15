@@ -27,7 +27,7 @@ function authorized(request, file) {
     && timingSafeEqual(Buffer.from(hash), Buffer.from(digest(auth[1])));
 }
 
-export async function handleAdmin(req, res, { pathname, store, file, getBuiltins, changed, readBody, json }) {
+export async function handleAdmin(req, res, { pathname, store, file, official, getBuiltins, changed, readBody, json }) {
   const host = "127.0.0.1:" + req.socket.localPort;
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -43,17 +43,22 @@ export async function handleAdmin(req, res, { pathname, store, file, getBuiltins
     return res.end(bytes);
   }
   if (!authorized(req, file)) return json(res, 401, { error: "请在终端运行 dscodex ui 重新打开管理页" });
-  const state = () => ({ providers: store.list(), revision: store.revision, builtins: getBuiltins(), warning: store.error });
-  if (req.method === "GET" && pathname === "/manage/api/state") return json(res, 200, state());
+  const state = async () => ({ official: await official?.status(), providers: store.list(), revision: store.revision, builtins: getBuiltins(), warning: store.error });
+  if (req.method === "GET" && pathname === "/manage/api/state") return json(res, 200, await state());
   if (req.method !== "POST" || req.headers["content-type"] !== "application/json") return json(res, 405, {});
   const start = Date.now();
   try {
     const data = JSON.parse(await readBody(req, 2 * 1024 * 1024));
+    if (official && ["/manage/api/official-check", "/manage/api/official-save"].includes(pathname)) {
+      const save = pathname.endsWith("-save");
+      await official.check(data, save);
+      return json(res, 200, save ? await state() : { available: true });
+    }
     const { provider, revision } = data;
     if (pathname === "/manage/api/save" || pathname === "/manage/api/delete") {
       const id = store.update(provider, revision, pathname.endsWith("delete"));
       changed();
-      return json(res, 200, { ...state(), id });
+      return json(res, 200, { ...await state(), id });
     }
     const draft = store.prepare(provider, true);
     if (pathname === "/manage/api/discover") {

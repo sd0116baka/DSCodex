@@ -43,6 +43,7 @@ import {
   validateProxyUrl,
 } from "./proxy-config.mjs";
 import { gatewayFile, gatewayOptions, gatewaySettings } from "./function-gateway.mjs";
+import { OfficialDeepSeek } from "./official.mjs";
 import { ProviderStore, providersPath } from "./providers.mjs";
 import { issueSession, sessionFile } from "./admin.mjs";
 import { createProxyServer } from "./proxy.mjs";
@@ -67,7 +68,7 @@ import {
   launchdPlistPath,
   systemdUnitPath,
 } from "./autostart.mjs";
-import { DEFAULT_PORT, HOST, VERSION, pathsFor, resolveCodexHome } from "./constants.mjs";
+import { DEFAULT_PORT, HOST, OFFICIAL_FLASH, VERSION, pathsFor, resolveCodexHome } from "./constants.mjs";
 import { APP_SERVER_WRAPPER, resolveRealCodex } from "./real-codex.mjs";
 
 function ts() {
@@ -487,14 +488,17 @@ async function serve(port) {
     return;
   }
   syncIfPossible(paths);
+  const providers = new ProviderStore(providersPath(paths));
   let gateway;
-  try { gateway = gatewayOptions(paths); }
+  try { gateway = providers.legacySlug ? null : gatewayOptions(paths); }
   catch {
     // Neither inherit the native key nor block other providers on malformed data.
     gateway = { deepSeekKey: "" };
     console.error("Could not load function gateway. Its model is unavailable.");
   }
-  const deepSeekKey = gateway ? gateway.deepSeekKey : resolveDeepSeekKey(process.env, paths.keyFile);
+  const official = gateway ? null : new OfficialDeepSeek(paths, () => resolveDeepSeekKey(process.env, paths.keyFile));
+  const deepSeekKey = gateway?.deepSeekKey ?? "";
+  const hasDeepSeek = official ? (await official.status()).ready : Boolean(deepSeekKey);
   const logger = {
     info: (message) => console.log(`${ts()} ${message}`),
     error: (message) => console.error(`${ts()} ${message}`),
@@ -520,10 +524,9 @@ async function serve(port) {
       process.exit(0);
     });
   };
-  const providers = new ProviderStore(providersPath(paths));
   if (providers.error) logger.error(providers.error);
   server = createProxyServer({
-    providers,
+    providers, official,
     adminFile: sessionFile(paths),
     ...gateway,
     deepSeekKey,
@@ -551,7 +554,7 @@ async function serve(port) {
   server.listen(port, HOST, () => {
     writePidState(paths, { pid: process.pid, port, routerToken, shutdownToken, instanceId });
     console.log(`${ts()} DSCodex ${VERSION} listening at http://${HOST}:${port}/v1`);
-    console.log(`${ts()} DeepSeek key: ${deepSeekKey ? "configured" : "missing (GPT OAuth passthrough still works)"}`);
+    console.log(`${ts()} DeepSeek auth: ${hasDeepSeek ? "configured" : "missing (GPT OAuth passthrough still works)"}`);
     const budget = compaction.maxUpstreamBytes;
     console.log(`${ts()} Image-history compaction: ${Number.isFinite(budget)
       ? `bodies over ${(budget / 1048576).toFixed(0)}MB shrink the oldest images to WebP q${compaction.webpQuality}`
@@ -1139,6 +1142,19 @@ async function status(port) {
 
 async function manageGateway([action = "status", base, model], paths) {
   const file = gatewayFile(paths);
+  const store = new ProviderStore(providersPath(paths));
+  if (action === "migrate") {
+    if (existsSync(paths.pid)) throw new Error("Stop the router before migrating");
+    const slug = store.migrateGateway(gatewayOptions(paths), base);
+    unlinkSync(file);
+    console.log("Migrated gateway to " + slug);
+    return;
+  }
+  if (store.legacySlug) {
+    if (action !== "status") throw new Error("Gateway migrated. Manage this provider with dscodex ui.");
+    console.log("Gateway migrated to custom providers. Use dscodex ui.");
+    return;
+  }
   if (action === "set") {
     const settings = gatewaySettings(base, model);
     const key = process.env.DSCODEX_GATEWAY_KEY?.trim() || await promptSecret("Gateway API Key: ");
@@ -1236,6 +1252,8 @@ Usage: dscodex <command> [--port ${DEFAULT_PORT}]
   providers   list configured model IDs for the CLI (no keys)
   ui          open local provider management (use --print for a private URL)
   gateway set <base-url> <model>  use an HTTPS function-only gateway (prompt or DSCODEX_GATEWAY_KEY)
+  gateway migrate [name]  move the legacy gateway into custom providers while stopped
+  official dsh|key|status  select local Harness or API-key authentication
   gateway status|clear  inspect or remove the separate gateway settings and key
   key set     store the DeepSeek API key (hidden prompt, or DEEPSEEK_API_KEY env)
   key status  show where the DeepSeek key comes from
@@ -1296,11 +1314,22 @@ async function main() {
   const port = parsePort(args);
   const { paths } = runtime();
   switch (command) {
+    case "official": {
+      const auth = new OfficialDeepSeek(paths, () => resolveDeepSeekKey(process.env, paths.keyFile));
+      const source = args[0] || "status";
+      if (source !== "status") {
+        if (existsSync(gatewayFile(paths))) throw new Error("Migrate the function gateway first");
+        await auth.check({ source }, true);
+        console.log("Restart the router to apply CLI changes");
+      }
+      console.log(JSON.stringify(await auth.status()));
+      break;
+    }
     case "providers": {
       const store = new ProviderStore(providersPath(paths));
       if (store.error) throw new Error(store.error);
       console.log("ChatGPT · native GPT catalog");
-      console.log("DeepSeek Flash · deepseek/deepseek-flash");
+      console.log("DeepSeek Flash · " + (store.legacySlug ? OFFICIAL_FLASH : "deepseek/deepseek-flash"));
       for (const { provider, model, slug } of store.routes()) {
         console.log([provider.name, model.name, provider.protocol, slug].join(" · "));
       }

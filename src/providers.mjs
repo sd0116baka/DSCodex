@@ -62,16 +62,35 @@ export class ProviderStore {
   constructor(file) {
     this.file = file;
     this.items = [];
+    this.legacySlug = null;
     this.error = null;
     this.revision = 0;
     try {
-      const { providers = [] } = readRouterConfig(file, { strict: true });
+      const { providers = [], legacySlug = null } = readRouterConfig(file, { strict: true });
+      check(legacySlug === null || (typeof legacySlug === "string" && legacySlug.startsWith("dsc/")), "旧模型映射无效");
+      this.legacySlug = legacySlug;
       this.items = providers.map(p => normalize(p, p, { loading: true }));
       check(new Set(this.items.map(p => p.id)).size === this.items.length, "重复的供应商");
     } catch {
       // Keep native routes alive, but never overwrite an unreadable store.
       this.error = "供应商配置读取失败，请检查 providers.json 后重新启动路由";
     }
+  }
+
+  migrateGateway(gateway, name) {
+    check(gateway?.deepSeekKey && !this.legacySlug, "没有可迁移的旧网关，或已完成迁移");
+    const p = this.prepare({ name: name || new URL(gateway.deepSeekBaseUrl).hostname,
+      base: gateway.deepSeekBaseUrl, key: gateway.deepSeekKey, protocol: "responses",
+      models: [{ id: gateway.functionGatewayModel, name: "DeepSeek Flash", context: 1048576,
+        output: 65536, effort: "max", vision: true }] });
+    check(!this.items.some(item => item.name === p.name), "供应商名称重复");
+    const providers = [...this.items, p];
+    const legacySlug = slugFor(p, p.models[0]);
+    writeRouterConfig(this.file, { providers, legacySlug });
+    this.items = providers;
+    this.legacySlug = legacySlug;
+    this.revision++;
+    return legacySlug;
   }
 
   list() {
@@ -96,7 +115,7 @@ export class ProviderStore {
       const index = this.items.findIndex(item => item.id === p.id);
       providers.splice(index < 0 ? providers.length : index, 0, p);
     }
-    writeRouterConfig(this.file, { providers });
+    writeRouterConfig(this.file, { providers, legacySlug: this.legacySlug });
     this.items = providers;
     this.revision++;
     return p.id;

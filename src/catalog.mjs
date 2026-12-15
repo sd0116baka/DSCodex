@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { DEEPSEEK_MODELS, deepSeekModelFor, isProviderModel } from "./constants.mjs";
+import { OFFICIAL_FLASH, DEEPSEEK_MODELS, deepSeekModelFor, isProviderModel } from "./constants.mjs";
 
 const HIGH = {
   effort: "high",
@@ -110,8 +110,11 @@ export function buildDeepSeekCatalogEntry(template, model = DEEPSEEK_MODELS[0]) 
 
 export function mergeProviderModels(models, store) {
   const base = models.filter(m => !isProviderModel(m.slug));
-  const template = base.find(m => m.slug === DEEPSEEK_MODELS[0].pickerSlug);
+  const template = base.find(m => deepSeekModelFor(m.slug));
   if (!template || !store) return base;
+  if (store.legacySlug) {
+    base[base.indexOf(template)] = { ...template, slug: OFFICIAL_FLASH, display_name: "🐳 DeepSeek Flash · 官方" };
+  }
   const extra = [];
   for (const { provider, model, slug } of store.routes()) {
     const entry = clone(template);
@@ -165,7 +168,7 @@ export function isCatalogReady(catalog) {
     slugs.add(model.slug);
   }
 
-  return DEEPSEEK_MODELS.every((model) => slugs.has(model.pickerSlug));
+  return slugs.has(OFFICIAL_FLASH) || DEEPSEEK_MODELS.every((model) => slugs.has(model.pickerSlug));
 }
 
 export function writeCatalog({ catalogPath, catalog }) {

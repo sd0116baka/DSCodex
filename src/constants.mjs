@@ -4,6 +4,7 @@ import { join } from "node:path";
 export const VERSION = "1.4.1";
 export const DEFAULT_PORT = 10110;
 export const HOST = "127.0.0.1";
+export const OFFICIAL_FLASH = "deepseek/official-flash";
 export const DEEPSEEK_MODELS = Object.freeze([
   Object.freeze({
     pickerSlug: "deepseek/deepseek-flash",
@@ -23,6 +24,7 @@ export const MANAGED_MARKER = "# DSCodex managed; remove with `dscodex uninstall
 
 export function deepSeekModelFor(model) {
   if (typeof model !== "string") return null;
+  if (model === OFFICIAL_FLASH) return DEEPSEEK_MODELS[0];
   const wireModel = model.startsWith("deepseek/") ? model.slice("deepseek/".length) : model;
   return wireModel === DEEPSEEK_MODELS[0].wireModel || LEGACY_DEEPSEEK_MODELS.has(wireModel)
     ? DEEPSEEK_MODELS[0]

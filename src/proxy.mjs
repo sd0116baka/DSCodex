@@ -13,7 +13,7 @@ import { Readable } from "node:stream";
 import { handleAdmin } from "./admin.mjs";
 import { SettingsError } from "./providers.mjs";
 import { inferProvider } from "./provider-http.mjs";
-import { isProviderModel } from "./constants.mjs";
+import { OFFICIAL_FLASH, isProviderModel } from "./constants.mjs";
 import { buildCatalog, mergeProviderModels } from "./catalog.mjs";
 import {
   CHATGPT_CODEX_BASE_URL,
@@ -661,6 +661,7 @@ export function createProxyServer({
   functionGatewayModel,
   providers,
   adminFile,
+  official,
   chatGptBaseUrl = CHATGPT_CODEX_BASE_URL,
   models = [],
   onModelsRefreshed,
@@ -680,6 +681,7 @@ export function createProxyServer({
   imageEncoder = null,
   openWebSocket,
 } = {}) {
+  if (official && (functionGatewayModel || deepSeekBaseUrl !== DEEPSEEK_BASE_URL)) throw new Error("Official credentials require the official endpoint");
   if (!validRouterToken(routerToken)) throw new Error("DSCodex routerToken is required");
   if (shutdownToken && !validRouterToken(shutdownToken)) throw new Error("Invalid DSCodex shutdownToken");
   const builtins = () => models.filter(m => m.visibility === "list" && !isProviderModel(m.slug)).map(m => ({
@@ -704,7 +706,7 @@ export function createProxyServer({
     if (providers && adminFile && url.pathname.startsWith("/manage/")) {
       try {
         return await handleAdmin(request, response, { pathname: url.pathname, store: providers, file: adminFile,
-          getBuiltins: builtins, changed: refresh, readBody: readRequestBody, json });
+          official, getBuiltins: builtins, changed: refresh, readBody: readRequestBody, json });
       } catch { return json(response, 500, { error: "管理页暂时不可用" }); }
     }
     const pathname = authorizedPath(url.pathname, routerToken);
@@ -733,7 +735,7 @@ export function createProxyServer({
     if (request.method === "GET" && pathname === "/health") {
       json(response, 200, {
         ok: true,
-        deepseek_key: Boolean(deepSeekKey),
+        deepseek_key: official ? (await official.status()).ready : Boolean(deepSeekKey),
         ...(instanceId ? { instance_id: instanceId } : {}),
       });
       return;
@@ -783,8 +785,10 @@ export function createProxyServer({
       } catch {
         throw requestError(400, "DSCodex could not parse the request body as JSON");
       }
-      if (isProviderModel(parsed?.model)) {
-        const route = providers?.resolve(parsed.model);
+      const legacy = parsed?.model !== OFFICIAL_FLASH && deepSeekModelFor(parsed?.model);
+      if (legacy && providers?.error) return json(response, 503, { error: { message: "Cannot resolve legacy model" } });
+      if (isProviderModel(parsed?.model) || (legacy && providers?.legacySlug)) {
+        const route = providers?.resolve(legacy ? providers.legacySlug : parsed.model);
         if (!route) return json(response, 404, { error: { message: "Model disabled or removed. Select another model." } });
         if (!["/v1/responses", "/responses"].includes(pathname)) return json(response, 404, { error: { message: "Unsupported endpoint" } });
         return await forwardProvider(request, response, route, parsed, routerToken, logger);
@@ -793,7 +797,10 @@ export function createProxyServer({
       const deepSeek = Boolean(deepSeekModel);
       const compactionRequest = deepSeek && isCompactionRequest(parsed);
       direction = compactionRequest ? "deepseek-compaction" : deepSeek ? "deepseek" : "chatgpt";
-      if (deepSeek && !deepSeekKey) {
+      if (parsed.model === OFFICIAL_FLASH && !official) {
+        return json(response, 503, { error: { message: "Official route unavailable" } });
+      }
+      if (deepSeek && !official && !deepSeekKey) {
         json(response, 503, { error: { message: "DEEPSEEK_API_KEY is not configured in the DSCodex server process" } });
         return;
       }
@@ -856,7 +863,24 @@ export function createProxyServer({
       }
       const baseUrl = deepSeek ? deepSeekBaseUrl : chatGptBaseUrl;
       const target = new URL(`${baseUrl.replace(/\/$/, "")}${upstreamPath(pathname)}${url.search}`);
-      const headers = copyRequestHeaders(request, deepSeek ? deepSeekKey : undefined);
+      let headers;
+      let revoked;
+      if (deepSeek && official) {
+        if (target.href !== DEEPSEEK_BASE_URL + "/responses") {
+          return json(response, 400, { error: { message: "Unexpected official destination" } });
+        }
+        try {
+          const auth = await official.credential(target.href);
+          headers = new Headers(auth.headers);
+          headers.set("content-type", "application/json");
+          headers.set("accept", "text/event-stream");
+          revoked = auth.revoked;
+        } catch (error) {
+          return json(response, 503, { error: { message: error instanceof SettingsError ? error.message : "DeepSeek authorization unavailable" } });
+        }
+      } else {
+        headers = copyRequestHeaders(request, deepSeek ? deepSeekKey : undefined);
+      }
       if (!rewrittenBody && request.headers["content-encoding"]) {
         headers.set("content-encoding", request.headers["content-encoding"]);
       }
@@ -873,7 +897,7 @@ export function createProxyServer({
         headers,
         body: outgoingBody,
         redirect: "manual",
-        signal: controller.signal,
+        signal: revoked ? AbortSignal.any([controller.signal, revoked]) : controller.signal,
       }).catch((error) => {
         throw controller.signal.aborted ? error : unreachableUpstream(error, target, deepSeek);
       });

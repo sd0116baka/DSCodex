@@ -20,7 +20,7 @@ const checked = b => b ? "checked" : "";
 const options = (list, selected) => Object.entries(list).map(([value, title]) =>
   `<option value="${value}" ${value === selected ? "selected" : ""}>${esc(title)}</option>`).join("");
 let state, selected, draft, dirty = false, busy = false, query = "", open = -1, timer;
-const labels = { gpt: "ChatGPT", ds: "DeepSeek" };
+const labels = { gpt: "ChatGPT", ds: "DeepSeek 官方" };
 const builtins = id => state.builtins.filter(m => id === "ds" ? m.deepseek : !m.deepseek);
 function flash(message, error = false) {
   clearTimeout(timer);
@@ -52,6 +52,7 @@ function confirmAction(title, body, label) {
 }
 function navigate(id) {
   selected = id;
+  labels.ds = state.official ? "DeepSeek 官方" : "DeepSeek 网关";
   query = "";
   open = -1;
   dirty = false;
@@ -59,7 +60,7 @@ function navigate(id) {
     : structuredClone(state.providers.find(p => p.id === id));
   const item = (id, label, pic, count = "") => `<button data-nav="${id}" class="${id === selected ? "selected" : ""} ${id === "new" ? "new" : ""}">${icon(pic)}<span>${esc(label)}</span><small>${count}</small></button>`;
   $("nav").innerHTML = item("all", "全部模型", "grid", allModels().length) +
-    '<h3>现有连接</h3>' + item("gpt", "ChatGPT", "cloud", builtins("gpt").length) + item("ds", "DeepSeek", "stack", builtins("ds").length) +
+    '<h3>现有连接</h3>' + item("gpt", "ChatGPT", "cloud", builtins("gpt").length) + item("ds", labels.ds, "stack", builtins("ds").length) +
     '<h3>自定义供应商</h3>' + state.providers.map(p => item(p.id, p.name, "box", p.enabled ? p.models.filter(m => m.enabled).length : "已停用")).join("") +
     item("new", "添加供应商", "add");
   render();
@@ -69,16 +70,38 @@ function allModels() {
   return [...state.builtins.map(m => ({ ...m, builtin:m.deepseek ? "ds" : "gpt", provider: labels[m.deepseek ? "ds" : "gpt"] })),
     ...state.providers.filter(p => p.enabled).flatMap(p => p.models.filter(m => m.enabled).map(m => ({ ...m, provider:p.name })))];
 }
+function officialSettings() {
+  const auth = state.official;
+  if (!auth || selected !== "ds") return "";
+  const dsh = auth.source === "dsh";
+  const status = auth.ready ? (dsh ? "已检测到 DSH 登录" : "已配置 API Key") :
+    (dsh ? "未检测到可用的 DSH 登录" : "待配置");
+  return `<section class="panel">
+    <div class="line"><h2>官方连接</h2><span class="tag">${status}</span></div>
+    <p>api.deepseek.com · ${dsh ? "当前使用本地 DSH 账号" : "当前使用官方 API Key"}</p>
+    <div class="fields">
+      <label>认证方式<select id="official-source">${options({dsh:"本地 DSH 账号", key:"官方 API Key"},auth.source)}</select></label>
+      <label id="official-secret" ${dsh ? "hidden" : ""}>官方 API Key<input type="password" autocomplete="new-password" id="official-key" placeholder="${auth.key ? "留空沿用现有密钥" : "输入 DeepSeek 官方密钥"}"></label>
+    </div>
+    <p id="dsh-note" ${dsh ? "" : "hidden"}>登录和退出在本机 DeepSeek Harness 中进行。每次请求使用当前登录，DSCodex 不保存 DSH 登录令牌。</p>
+    <p>验证授权只查询官方模型列表。余额不足时可在 Codex 菜单手动选择第三方线路。</p>
+    <div class="line official-actions"><span id="auth-result" role="status"></span><div class="bar">
+    <button data-action="official-check">验证授权</button><button class="primary" data-action="official-save">保存认证方式</button>
+    </div></div>
+  </section>`;
+}
 function render() {
   const count = allModels().length;
   const title = draft ? (draft.id ? draft.name : "添加供应商") : labels[selected] || "全部模型";
   let note = selected === "all" ? `${state.providers.filter(p => p.enabled).length + 2} 个连接 · ${count} 个菜单模型` :
     selected === "gpt" ? "沿用 Codex 的 ChatGPT 订阅登录，登录和默认模型在 Codex 中管理。" :
-    "沿用原有 DeepSeek Flash 连接。添加其他线路时可使用不同的显示名称。";
+    state.official ? "此设置只影响 DeepSeek 官方模型，第三方线路在左侧单独管理。" :
+    "正在使用旧版网关。请先运行 dscodex gateway migrate 完成迁移。";
   if (draft) note = "每个供应商单独保存密钥。只将所选模型的请求发送到该地址。";
   $("view").innerHTML = `<div class="heading"><div><h1>${esc(title)}</h1><p>${note}</p></div>
   ${draft ? '<label class="switch-label"><input type="checkbox" data-field="enabled" ' + checked(draft.enabled) + '>启用供应商</label>' :
     '<button class="primary" data-nav="new">' + icon("add") + '添加供应商</button>'}</div>
+  ${officialSettings()}
   ${state.warning ? '<p class="danger">' + esc(state.warning) + '</p>' : ""}
   ${draft ? `<section class="panel"><div class="line"><h2>连接设置</h2><span class="caption">密钥仅保存在本机</span></div>
     <div class="fields">
@@ -137,6 +160,15 @@ function renderList() {
 }
 function newModel(id="") { return {id, name:"", enabled:!id, context:128000, output:8192, effort:"off", vision:false}; }
 document.addEventListener("input", ({target:t}) => {
+  if (t.id === "official-source" || t.id === "official-key") {
+    const dsh = $("official-source").value === "dsh";
+    $("official-secret").hidden = dsh;
+    $("dsh-note").hidden = !dsh;
+    if (dsh) $("official-key").value = "";
+    $("auth-result").textContent = "";
+    dirty = true;
+    return;
+  }
   if (t.id === "query") { query = t.value; renderList(); return; }
   if (!draft) return;
   const value = t.type === "checkbox" ? t.checked : t.value.trim();
@@ -153,6 +185,20 @@ async function act(b) {
   const { nav, action } = b.dataset;
   if (nav) {
     if (!dirty || await confirmAction("放弃未保存的更改？", "离开后将丢弃当前编辑。", "放弃")) navigate(nav);
+    return;
+  }
+  if (action === "official-check" || action === "official-save") {
+    const source = $("official-source").value;
+    const key = source === "key" ? $("official-key").value.trim() : "";
+    $("auth-result").textContent = "正在验证官方授权…";
+    try {
+      const result = await api(action, { source, key });
+      if (action === "official-save") {
+        state = result;
+        navigate("ds");
+      }
+      $("auth-result").textContent = (action === "official-save" ? "已保存 · " : "") + "模型列表验证通过，未检查余额";
+    } catch (error) { $("auth-result").textContent = error.message; }
     return;
   }
   const i = Number(b.closest(".entry")?.dataset.index);

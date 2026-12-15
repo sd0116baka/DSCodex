@@ -47,7 +47,9 @@ child.stdout.on("data", (chunk) => {
         "native GPT catalog entries were not preserved",
       );
       const expected = [
-        ["deepseek/deepseek-flash", "🐳 DeepSeek Flash"],
+        message.result?.data?.some(m => m.model === "deepseek/official-flash")
+          ? ["deepseek/official-flash", "🐳 DeepSeek Flash · 官方"]
+          : ["deepseek/deepseek-flash", "🐳 DeepSeek Flash"],
       ];
       const models = expected.map(([slug, displayName]) => {
         const model = message.result?.data?.find((item) => item.model === slug);

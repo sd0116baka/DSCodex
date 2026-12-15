@@ -1,0 +1,10 @@
+{
+  "dependencies": {
+    "@deepseek-ai/dsh-credentials-local": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-deepseek-account": "0.3.0-rc.2",
+    "@deepseek-ai/cordis": "4.2.0"
+  },
+  "name": "dscodex-local-dsh",
+  "private": true,
+  "type": "module"
+}
